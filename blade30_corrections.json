@@ -1,0 +1,13 @@
+{
+ "version": 1,
+ "about": "Manual fixes applied by blade30_qc.load_annotations on top of the original LabelMe files, which are never edited. instance_id is '<blade>/<image stem>#<shape index>'. op split_y cuts a polygon along the line y = split_at (image pixels): the upper part keeps the original index (and above_label, if given); the lower part becomes the next free index in that image (with below_label, if given). Dedup tags for the pieces are kept in blade30_dedup_state.json like any other tag.",
+ "corrections": [
+  {
+   "instance_id": "Blade_20/1_06b45072-2871-4fb4-8ddb-d2356863f4de#2",
+   "op": "split_y",
+   "split_at": 2263,
+   "below_label": "leading edge;erosion;continuous or deep",
+   "note": "The lower part (new #3) overlaps Blade_20/2_7a69b364-6cd3-45d2-8bb8-12a93b140897#0; both carry dedup tag A. The upper part keeps 'coating or LEP only'."
+  }
+ ]
+}
