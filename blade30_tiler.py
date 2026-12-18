@@ -35,6 +35,20 @@ Exclusion rules (each toggleable; see the --no-r* flags):
         --mask-overrides): the baseline run keeps one patch size and one
         --pos-frac everywhere, so Blade_22 frame 1 is grid-tiled with its
         (wrong) mask like any other frame.
+    R6  elongation relief (OFF by default; opt in with --elongation-relief).
+        A long, narrow polygon (a trailing-edge crack ~13 px wide) can cross a
+        whole tile yet cover well under --pos-frac of it. For each (tile,
+        polygon) pair the coverage threshold becomes
+            pos_frac * (1 - a + a * exp(-r / R)),
+        r = (major axis of the polygon's piece inside the tile: the farthest
+        pair of its hull points) / (the polygon's mean thickness, 2 * area /
+        perimeter of the WHOLE polygon). Thickness is a property of the label,
+        so the tile edge never truncates it and no boundary exception is
+        needed; compact blobs get r ~ 2 and almost no relief. a (--elong-a,
+        0.75) sets the floor (1 - a); R (--elong-R, 34.5) is the decay scale,
+        set as the largest round value at which every severe feature yields a
+        patch at stride 112, blade mask 25 %, pos-frac 10 % (Blade_17:Jminus1
+        qualifies for R <= ~52). Applies to every bucket.
     partial  (not toggleable) the tile overlaps an annotation, but below
         --pos-frac for all of them: neither a positive nor background (§6).
 
@@ -444,7 +458,55 @@ def cover_matrix(boxes, sub, patch):
     return cov
 
 
-def classify(cov_row, sub, pos_frac):
+def mean_thickness(geom):
+    """2 * area / perimeter: the width of a long, thin strip (and the radius of
+    a disc). Computed on the whole polygon, never on a tile's piece of it."""
+    return 2.0 * geom.area / geom.length if geom.length > 0 else 0.0
+
+
+def clipped_major(boxes, geom):
+    """Major axis of geom inside each box: the farthest pair of points of the
+    clipped piece's convex hull (a diameter, so it is exact for any shape)."""
+    out = np.zeros(len(boxes))
+    for k, h in enumerate(shapely.convex_hull(shapely.intersection(boxes, geom))):
+        c = shapely.get_coordinates(h)
+        if len(c) > 1:
+            d = ((c[:, None, :] - c[None, :, :]) ** 2).sum(-1)
+            out[k] = math.sqrt(d.max())
+    return out
+
+
+def relief_factor(r, a, R):
+    """R6 multiplier on --pos-frac: 1 for r = 0, falling to (1 - a)."""
+    return 1.0 - a + a * np.exp(-np.asarray(r, float) / R)
+
+
+def elongation_ratio(cov, boxes, sub):
+    """(n_tiles, n_polys) r for every pair with partial coverage (0 elsewhere)."""
+    r = np.zeros_like(cov)
+    for j, g in enumerate(sub["geom"]):
+        t = np.flatnonzero(cov[:, j] > 0)
+        w = mean_thickness(g)
+        if t.size and w > 0:
+            r[t, j] = clipped_major(boxes[t], g) / w
+    return r
+
+
+def threshold_matrix(cov, boxes, sub, args):
+    """Per-(tile, polygon) coverage threshold: --pos-frac, relaxed by R6 when
+    on. Only pairs that could change outcome (between the floor and --pos-frac)
+    are measured, so turning R6 on never alters an already-qualifying tile."""
+    thr = np.full_like(cov, args.pos_frac)
+    if not getattr(args, "r6", False) or not cov.size:
+        return thr
+    band = (cov >= args.pos_frac * (1 - args.elong_a)) & (cov < args.pos_frac)
+    if band.any():
+        r = elongation_ratio(np.where(band, cov, 0.0), boxes, sub)
+        thr[band] = args.pos_frac * relief_factor(r[band], args.elong_a, args.elong_R)
+    return thr
+
+
+def classify(cov_row, sub, pos_frac, thr_row=None):
     """Bucket-precedence label for one tile (brief §6).
 
     Returns bucket, label, pos_cover, feature_ids (any overlap), and
@@ -454,7 +516,8 @@ def classify(cov_row, sub, pos_frac):
     """
     hit = np.flatnonzero(cov_row > 0)
     feats = sorted(set(sub["feature_id"].iloc[hit]))
-    qual = [j for j in hit if cov_row[j] >= pos_frac]
+    thr = np.full(len(cov_row), pos_frac) if thr_row is None else thr_row
+    qual = [j for j in hit if cov_row[j] >= thr[j]]
     pos_feats = sorted(set(sub["feature_id"].iloc[qual]))
     if qual:
         j = min(qual, key=lambda j: (RANK[sub["bucket"].iloc[j]], -cov_row[j],
@@ -558,9 +621,10 @@ def tile_frames(index, ann, args):
         x0s, y0s = xs[ix], ys[iy]
         boxes = shapely.box(x0s, y0s, x0s + P, y0s + P)
         cov = cover_matrix(boxes, sub, P) if len(sub) else np.zeros((len(boxes), 0))
+        thr = threshold_matrix(cov, boxes, sub, args)
 
         for t in range(len(boxes)):
-            bucket, label, pc, feats, pos = classify(cov[t], sub, args.pos_frac)
+            bucket, label, pc, feats, pos = classify(cov[t], sub, args.pos_frac, thr[t])
             rows.append(_row(rec, x0s[t], y0s[t], P, bf[iy[t], ix[t]], bucket, label, pc,
                              feats, pos, exclusion(rec.blade_no, key, bucket, args, ext_frames),
                              r4))
@@ -933,7 +997,9 @@ def write_report(s, man, path):
          "",
          f"Patch {p['patch']} px, stride {p['stride']}, min-blade-frac {p['min_blade_frac']}, "
          f"pos-frac {p['pos_frac']}, seed {p['seed']}, {p['folds']} folds. "
-         f"Rules on: R1 {p['r1']}, R2 {p['r2']}, R3 {p['r3']}, R5 (mask overrides) {p['r5']}.",
+         f"Rules on: R1 {p['r1']}, R2 {p['r2']}, R3 {p['r3']}, R5 (mask overrides) {p['r5']}, "
+         f"R6 (elongation relief) {p.get('r6', False)}"
+         + (f" (a {p['elong_a']}, R {p['elong_R']})" if p.get('r6') else "") + ".",
          "",
          f"**{s['n_patches']:,} patches emitted** from {s['n_frames']} frames; "
          f"{s['n_excluded_rows']:,} excluded rows kept in `excluded_patches.parquet`; "
@@ -1234,6 +1300,10 @@ def main(argv=None):
     p.add_argument("--mask-overrides", dest="r5", action="store_true",
                    help="R5 on: replace MASK_OVERRIDES frames with centred patches "
                         "(off in the baseline)")
+    p.add_argument("--elongation-relief", dest="r6", action="store_true",
+                   help="R6: relax --pos-frac for long, narrow polygons (off in the baseline)")
+    p.add_argument("--elong-a", type=float, default=0.75, help="R6 floor: threshold >= (1 - a) * pos-frac")
+    p.add_argument("--elong-R", type=float, default=34.5, help="R6 decay scale of the aspect ratio")
     p.add_argument("--no-repro-check", dest="check_repro", action="store_false",
                    help="skip check 8 (rebuild and compare bytes)")
     args = p.parse_args(argv)
