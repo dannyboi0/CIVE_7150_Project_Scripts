@@ -36,7 +36,9 @@ Stages:
     --stage fit        out-of-fold fits for every run (inner CV picks C)
     --stage evaluate   metrics, operating points, masked-vs-unmasked, controls, figures, report
     --stage repro      refit one fold and re-extract a few frames; compare bit for bit
-    --stage all        features, fit, evaluate
+    --stage policy     alert-policy study: per-fold / per-blade score normalisation of the
+                       OOF defect scores (post-processing, no refits) -> results/policy/
+    --stage all        features, fit, evaluate, policy
     --blade N          smoke mode: one blade, within-blade folds (fold_feature),
                        frames as bootstrap clusters. Mechanics only; numbers mean nothing.
 
@@ -1059,7 +1061,7 @@ def severe_curve(ev, sweeps, feats):
     that completes step k is the k-th best-ranked severe feature."""
     rows = []
     for name, sw in sweeps.items():
-        if RUN_BY_NAME[name].get("kind") == "majority":     # all scores tied: no ranking
+        if RUN_BY_NAME.get(name, {}).get("kind") == "majority":     # all scores tied: no ranking
             continue
         fe = feats[(feats["run"] == name) & (feats["bucket"] == "Severe")].sort_values("score_any", ascending=False)
         for k in range(1, int(ev.severe.sum()) + 1):
@@ -1798,6 +1800,305 @@ def stage_evaluate(cfg):
 # Reproducibility check
 # --------------------------------------------------------------------------
 
+# --------------------------------------------------------------------------
+# Alert policy: per-fold / per-blade score normalisation (no refits)
+# --------------------------------------------------------------------------
+
+POLICY_BASES = ["hoglbp_unmasked__blade", "hoglbp_masked__blade", "hoglbp_masked_neutral__blade",
+                "rgb__blade", "hoglbp_unmasked__feature"]
+POLICIES = {"raw": "Global threshold on raw score (as reported)",
+            "foldz": "Per-fold robust z of the logit",
+            "bladez": "Per-blade robust z of the logit",
+            "bladerank": "Per-blade rank (review budget per blade)"}
+POLICY_SHORT = {"raw": "global (raw)", "foldz": "per-fold z", "bladez": "per-blade z", "bladerank": "per-blade rank"}
+POLICY_STYLE = {"raw": (bt.INK["primary"], "-"), "foldz": ("#2a78d6", (0, (1, 1.5))),
+                "bladez": ("#eb6834", (0, (4, 2))), "bladerank": ("#1baf7a", "-")}
+
+
+def _logit(p):
+    p = np.clip(np.asarray(p, np.float64), 1e-300, 1 - 1e-16)   # wide clip: no artificial ties
+    return np.log(p) - np.log1p(-p)
+
+
+def normalise(ev, p_def, policy, fold):
+    """Alert score under a policy. Group statistics come from the group's scored
+    evaluation tiles (labelled + partial) and use no labels, so the rule is
+    available at deployment (a survey covers the whole blade). R1/R2 tiles get
+    their group's transform. Every transform is strictly increasing within a
+    group, so within-group rankings (and within-group AP) are unchanged."""
+    if policy == "raw":
+        return np.asarray(p_def, np.float64)
+    z = _logit(p_def)
+    groups = fold if policy == "foldz" else ev.blade
+    out = np.full(len(z), np.nan)
+    for g in np.unique(groups):
+        gm = groups == g
+        ref = np.sort(z[gm & ev.evalm])
+        if not len(ref):
+            continue
+        if policy == "bladerank":            # 1 - share of the blade's tiles scoring >= this tile
+            out[gm] = 1.0 - (len(ref) - np.searchsorted(ref, z[gm], "left")) / len(ref)
+        else:                                # robust z: median and MAD of the group's logits
+            med = np.median(ref)
+            mad = np.median(np.abs(ref - med)) * 1.4826
+            out[gm] = (z[gm] - med) / max(mad, 1e-9)
+    return out
+
+
+def _ap_grouped(y, s, groups):
+    from sklearn.metrics import average_precision_score
+    aps = [average_precision_score(y[groups == g], s[groups == g]) for g in np.unique(groups) if y[groups == g].any()]
+    return float(np.mean(aps)) if aps else np.nan
+
+
+def policy_boot(ev, s, W, target=RECALL_TARGET):
+    """Paired cluster bootstrap over blades with the threshold RE-CHOSEN in every
+    replicate: the highest threshold finding >= target of the (blade-weighted)
+    defect features, then the weighted median and total of flagged tiles per
+    blade. Returns (B, 3): threshold, median flagged per blade, total flagged."""
+    s_any = ev.fscore(s, "any")
+    cl = {b: i for i, b in enumerate(ev.cluster_names)}
+    fb = ev.feats["blade_no"].map(cl).to_numpy()
+    order = np.argsort(-s_any, kind="stable")
+    sa, fbo = s_any[order], fb[order]
+    per_blade = [np.sort(s[ev.evalm & (ev.blade == b)]) for b in ev.blades_eval]
+    bidx = np.array([cl[b] for b in ev.blades_eval])
+    res = np.full((len(W), 3), np.nan)
+    for r, w in enumerate(W):
+        cw = np.cumsum(w[fbo])
+        if cw[-1] <= 0:
+            continue
+        thr = sa[np.searchsorted(cw, target * cw[-1] - 1e-9)]
+        cnt = np.array([len(v) - np.searchsorted(v, thr, "left") for v in per_blade])
+        bw = w[bidx].astype(int)
+        res[r] = (thr, np.median(np.repeat(cnt, bw)), (cnt * bw).sum())
+    return res
+
+
+def fig_policy_operating(sweeps, ops, path, kind="all"):
+    """2 x 2 panels (one per model), lines = alert policies. kind='all': x =
+    defect-level recall over all features; kind='severe': x = severe k of 11."""
+    plt = _plt()
+    from matplotlib.lines import Line2D
+    bases = POLICY_BASES[:4]
+    fig, axes = plt.subplots(2, 2, figsize=(12, 8), constrained_layout=True, sharey=True)
+    for ax, base in zip(axes.ravel(), bases):
+        bt._style(ax)
+        for pol, (col, ls) in POLICY_STYLE.items():
+            name = f"{base}+{pol}"
+            if name not in sweeps:
+                continue
+            op = ops.set_index("run").loc[name]
+            if kind == "all":
+                sw = sweeps[name].sort_values("threshold", ascending=False)
+                ax.step(sw["defect_feature_recall"], np.maximum(sw["flagged_per_blade_median"], 0.5),
+                        where="post", color=col, lw=2, ls=ls)
+                ax.plot([op["defect_feature_recall"]], [max(op["flagged_per_blade_median"], 0.5)], "o", ms=7,
+                        color=col, mec=bt.INK["surface"], mew=1.5)
+            else:
+                d = sweeps[name]
+                ks = np.arange(0, 12)
+                ys = [max(d.loc[d["severe_found"] >= k, "flagged_per_blade_median"].min(), 0.5) if k else 0.5
+                      for k in ks]
+                ax.step(np.r_[ks, 11.5], np.r_[ys, ys[-1]], where="post", color=col, lw=2, ls=ls)
+        if kind == "all":
+            ax.axvline(RECALL_TARGET, color=bt.INK["muted"], lw=1.2, ls=(0, (3, 3)))
+            ax.set_xlim(0, 1.01)
+            ax.set_xlabel("Defect-level recall (share of 62 defect features found)")
+        else:
+            ax.set_xlim(0, 11.5)
+            ax.set_xticks(range(12))
+            ax.set_xlabel("Severe features found (k of 11, pooled)")
+        ax.set_yscale("log")
+        ax.set_ylabel("Flagged tiles per blade (median)")
+        ax.set_title(LABEL[base.split("__")[0]] + ", blade-grouped folds", loc="left")
+    h = [Line2D([], [], color=c, lw=2, ls=ls) for c, ls in POLICY_STYLE.values()]
+    lab = [POLICY_SHORT[p] for p in POLICY_STYLE]
+    if kind == "all":
+        h.append(Line2D([], [], ls="none", marker="o", ms=7, color=bt.INK["secondary"]))
+        lab.append(f"operating point ({RECALL_TARGET:.0%} of features)")
+    fig.legend(h, lab, frameon=False, fontsize=8.5, ncol=len(lab), loc="outside lower center")
+    fig.savefig(path, dpi=160)
+    plt.close(fig)
+
+
+def fig_policy_per_blade(tabs, ops, base, path):
+    """Flagged tiles on each blade at each policy's own operating point."""
+    plt = _plt()
+    fig, ax = plt.subplots(figsize=(12, 4.2), constrained_layout=True)
+    bt._style(ax)
+    pols = list(POLICY_STYLE)
+    for i, pol in enumerate(pols):
+        name = f"{base}+{pol}"
+        tab = tabs[tabs["run"] == name].sort_values("blade_no")
+        if not len(tab):
+            continue
+        col, _ = POLICY_STYLE[pol]
+        x = np.arange(len(tab)) + (i - 1.5) * 0.17
+        op = ops.set_index("run").loc[name]
+        ax.plot(x, np.maximum(tab["total"], 0.5), "o", ms=5.5, color=col, mec=bt.INK["surface"], mew=1,
+                label=f"{POLICY_SHORT[pol]}: median {op['flagged_per_blade_median']:.0f}, "
+                      f"max {op['flagged_per_blade_max']:,}, total {op['flagged_total']:,}")
+        blades = tab["blade_no"].to_numpy()
+    ax.set_xticks(np.arange(len(blades)), [str(b) for b in blades])
+    ax.set_yscale("log")
+    ax.set_xlabel("Blade")
+    ax.set_ylabel("Flagged tiles (labelled + partial)")
+    ax.set_title(f"{LABEL[base.split('__')[0]]}: flagged tiles per blade at each policy's "
+                 f"{RECALL_TARGET:.0%} operating point", loc="left")
+    h, lab = ax.get_legend_handles_labels()
+    fig.legend(h, lab, frameon=False, fontsize=7.5, ncol=2, loc="outside lower center")
+    fig.savefig(path, dpi=160)
+    plt.close(fig)
+
+
+def fig_policy_boot(bdiff, path):
+    """Forest plot: workload ratio (policy / global) at the 90 % target, 95 % CI."""
+    plt = _plt()
+    d = bdiff.copy()
+    fig, ax = plt.subplots(figsize=(10, 0.32 * len(d) + 1.4), constrained_layout=True)
+    bt._style(ax)
+    y = np.arange(len(d))[::-1]
+    for yi, (_, r) in zip(y, d.iterrows()):
+        col, _ = POLICY_STYLE[r["policy"]]
+        ax.plot([r["ratio_ci_lo"], r["ratio_ci_hi"]], [yi, yi], color=col, lw=2)
+        ax.plot([r["ratio"]], [yi], "o", ms=7, color=col, mec=bt.INK["surface"], mew=1.5)
+    ax.axvline(1.0, color=bt.INK["muted"], lw=1.2, ls=(0, (3, 3)))
+    ax.set_yticks(y, [f"{LABEL[r['base'].split('__')[0]]} ({r['base'].split('__')[1]} folds): "
+                      f"{POLICY_SHORT[r['policy']]}" for _, r in d.iterrows()], fontsize=7.5)
+    ax.set_xscale("log")
+    ax.set_xlabel(f"Median flagged tiles per blade at {RECALL_TARGET:.0%} defect-level recall,\n"
+                  "policy / global threshold (threshold re-chosen in each bootstrap replicate)")
+    ax.set_title("Workload ratio vs the global threshold, 95 % CI (blades)", loc="left")
+    fig.savefig(path, dpi=160)
+    plt.close(fig)
+
+
+def stage_policy(cfg):
+    from sklearn.metrics import average_precision_score
+    t, _ = cached_tiles(cfg)
+    aux = dict(np.load(cfg.cache / "aux.npz"))
+    ev = Ev(t, aux, cfg.smoke)
+    out = cfg.results / "policy"
+    (out / "figures").mkdir(parents=True, exist_ok=True)
+    W = boot_weights(ev.nc, (7, 3))
+    ones = np.ones((1, ev.nc))
+    ops, lofo, tabs, feats, aps, bt_rows, sweeps, boots = [], [], [], [], [], [], {}, {}
+    y_man = ev.y[ev.man] == "defect"
+    for base in POLICY_BASES:
+        f = cfg.results / "oof_scores" / f"{base}.parquet"
+        if not f.is_file():
+            continue
+        d = pd.read_parquet(f)
+        if not (d["patch_id"].to_numpy() == t["patch_id"].to_numpy()).all():
+            raise AssertionError(f"{f} rows do not match the cache")
+        p_def = d["p_defect"].to_numpy(np.float64)
+        proto = RUN_BY_NAME[base]["protocol"]
+        fold = t[fold_col(proto, cfg.smoke)].to_numpy()
+        for pol in POLICIES:
+            name = f"{base}+{pol}"
+            s = normalise(ev, p_def, pol, fold)
+            P3 = np.zeros((len(s), 3))
+            P3[:, 2] = s                                   # every routine below reads column 2 only
+            row, thr, tab, fe = operating_point(ev, P3, name, fold)
+            row.update(base=base, policy=pol)
+            ops.append(row)
+            tabs.append(tab)
+            feats.append(fe)
+            sm, _ = lofo_check(ev, P3, name, proto)
+            lofo.append(dict(base=base, policy=pol, **sm))
+            sweeps[name] = sweep(ev, P3, name)
+            aps.append(dict(run=name, base=base, policy=pol,
+                            ap_defect_pooled=average_precision_score(y_man, s[ev.man]),
+                            ap_defect_fold_mean=_ap_grouped(y_man, s[ev.man], fold[ev.man]),
+                            ap_defect_within_blade_mean=_ap_grouped(y_man, s[ev.man], ev.blade[ev.man])))
+            boots[(base, pol)] = (policy_boot(ev, s, W), policy_boot(ev, s, ones)[0])
+        log(f"policy: {base} done")
+    ops, lofo, aps = pd.DataFrame(ops), pd.DataFrame(lofo), pd.DataFrame(aps)
+    tabs = pd.concat(tabs, ignore_index=True)
+    fe = pd.concat(feats, ignore_index=True)
+    sev = severe_curve(ev, sweeps, fe)
+
+    # invariants: monotone-within-group transforms cannot change within-group AP.
+    # Per-fold z is monotone within a blade only when folds hold whole blades.
+    inv = []
+    for base in aps["base"].unique():
+        a = aps[aps["base"] == base].set_index("policy")
+        nested = ["raw", "bladez", "bladerank"] + (["foldz"] if RUN_BY_NAME[base]["protocol"] == "blade" else [])
+        inv.append(dict(base=base,
+                        within_blade_ap_equal=bool(np.allclose(a.loc[nested, "ap_defect_within_blade_mean"],
+                                                               a.loc["raw", "ap_defect_within_blade_mean"], atol=1e-9)),
+                        fold_mean_ap_equal_foldz=bool(np.isclose(a.loc["foldz", "ap_defect_fold_mean"], a.loc["raw", "ap_defect_fold_mean"], atol=1e-9))))
+    inv = pd.DataFrame(inv)
+    if not (inv["within_blade_ap_equal"].all() and inv["fold_mean_ap_equal_foldz"].all()):
+        raise AssertionError(f"normalisation changed a within-group ranking:\n{inv}")
+
+    # bootstrap: policy vs global, paired, threshold re-chosen per replicate
+    for (base, pol), (b, pt) in boots.items():
+        if pol == "raw":
+            continue
+        braw, praw = boots[(base, "raw")]
+        ratio = b[:, 1] / np.maximum(braw[:, 1], 0.5)
+        bt_rows.append(dict(base=base, policy=pol, median_raw=praw[1], median_policy=pt[1],
+                            ratio=pt[1] / max(praw[1], 0.5), ratio_ci_lo=ci(ratio)[0], ratio_ci_hi=ci(ratio)[1],
+                            median_diff=pt[1] - praw[1], median_diff_ci_lo=ci(b[:, 1] - braw[:, 1])[0],
+                            median_diff_ci_hi=ci(b[:, 1] - braw[:, 1])[1],
+                            total_raw=praw[2], total_policy=pt[2],
+                            total_ratio_ci_lo=ci(b[:, 2] / np.maximum(braw[:, 2], 1))[0],
+                            total_ratio_ci_hi=ci(b[:, 2] / np.maximum(braw[:, 2], 1))[1],
+                            p_policy_lower=float(np.mean(b[:, 1] < braw[:, 1]))))
+    bdiff = pd.DataFrame(bt_rows)
+
+    ops.to_csv(out / "policy_operating_points.csv", index=False)
+    lofo.to_csv(out / "policy_lofo.csv", index=False)
+    aps.to_csv(out / "policy_ap.csv", index=False)
+    bdiff.to_csv(out / "policy_bootstrap.csv", index=False)
+    tabs.to_csv(out / "policy_flagged_per_blade.csv", index=False)
+    sev.to_csv(out / "policy_severe_curve.csv", index=False)
+    fe[["run", "feature_id", "blade_no", "bucket", "score_any", "rank", "detected"]].to_csv(
+        out / "policy_defect_level_recall.csv", index=False)
+    inv.to_csv(out / "policy_invariants.csv", index=False)
+
+    fg = out / "figures"
+    fig_policy_operating(sweeps, ops, fg / "fig_policy_operating_curves.png", "all")
+    fig_policy_operating(sweeps, ops, fg / "fig_policy_severe_curves.png", "severe")
+    fig_policy_per_blade(tabs, ops, "hoglbp_unmasked__blade", fg / "fig_policy_per_blade_unmasked.png")
+    fig_policy_boot(bdiff, fg / "fig_policy_workload_ratio.png")
+
+    # which features change status at the operating point (policy vs raw)
+    det = fe.pivot_table(index=["feature_id", "bucket"], columns="run", values="detected").reset_index()
+    flips = []
+    for base in POLICY_BASES:
+        for pol in ("foldz", "bladez", "bladerank"):
+            a, b = f"{base}+raw", f"{base}+{pol}"
+            if a in det and b in det:
+                for _, r in det.iterrows():
+                    if r[a] != r[b]:
+                        flips.append(dict(base=base, policy=pol, feature_id=r["feature_id"], bucket=r["bucket"],
+                                          found_raw=bool(r[a]), found_policy=bool(r[b])))
+    flips = pd.DataFrame(flips)
+    flips.to_csv(out / "policy_feature_flips.csv", index=False)
+
+    cols = ["base", "policy", "threshold", "defect_features_found", "strict_features_found", "severe_found",
+            "flagged_per_blade_median", "flagged_per_blade_max", "flagged_total", "clean_far", "tile_recall_defect"]
+    s11 = sev[sev["k"] == sev["k"].max()][["run", "flagged_per_blade_median", "kth_feature"]]
+    L = ["# Alert policy: per-blade score normalisation (Method 1 OOF scores, no refits)", "",
+         f"Generated {time.strftime('%Y-%m-%d %H:%M')} by `blade30_method1.py --stage policy`.", "",
+         "Policies (all use only unlabelled scores of the group's labelled + partial tiles):", ""]
+    L += [f"- `{k}`: {v}" for k, v in POLICIES.items()]
+    L += ["", "Every transform is strictly increasing within its group, so within-blade AP (and fold-mean AP "
+          f"for per-fold z) is unchanged by construction; checked: {json.dumps(inv.to_dict('records'))}.", "",
+          f"## Operating points ({RECALL_TARGET:.0%} defect-level recall)", "", _md(ops, cols), "",
+          "## Leave-one-fold-out threshold check", "", _md(lofo), "",
+          "## Workload vs the global threshold (paired cluster bootstrap over blades, B = "
+          f"{N_BOOT}, threshold re-chosen in every replicate)", "", _md(bdiff), "",
+          "## AP of the defect score under each policy", "", _md(aps), "",
+          "## Cost of finding all 11 severe features", "", _md(s11), "",
+          "## Defect features whose status changes at the operating point", "", _md(flips), ""]
+    (out / "per_blade_normalisation.md").write_text("\n".join(L), encoding="utf-8")
+    log(f"policy study written to {out}")
+
+
 def stage_repro(cfg):
     """Refit fold 0 of the main run and compare with the saved model; re-extract
     three frames and compare features with the cache, bit for bit."""
@@ -1833,7 +2134,7 @@ def stage_repro(cfg):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--stage", choices=["features", "fit", "evaluate", "repro", "all"], required=True)
+    ap.add_argument("--stage", choices=["features", "fit", "evaluate", "repro", "policy", "all"], required=True)
     ap.add_argument("--blade", type=int, default=None, help="smoke mode: one blade, within-blade folds")
     ap.add_argument("--cache", type=Path, default=CACHE)
     ap.add_argument("--results", type=Path, default=RESULTS)
@@ -1856,6 +2157,8 @@ def main(argv=None):
         stage_fit(cfg)
     if cfg.stage in ("evaluate", "all"):
         stage_evaluate(cfg)
+    if cfg.stage in ("policy", "all"):
+        stage_policy(cfg)
     if cfg.stage == "repro":
         stage_repro(cfg)
 
